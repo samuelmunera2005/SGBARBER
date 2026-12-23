@@ -11,6 +11,7 @@ import {
   whatsappLink,
 } from "@/lib/config";
 import { formatDateTimeCO, ymdInBogota, addMinutes, overlaps } from "@/lib/time";
+import { getRequestOrigin } from "@/lib/origin";
 
 export const dynamic = "force-dynamic";
 
@@ -277,7 +278,7 @@ export async function POST(req: Request) {
 
     // 9) Build WhatsApp message for the barber
     const when = formatDateTimeCO(slot.start_at);
-    const origin = req.headers.get("origin") || process.env.NEXT_PUBLIC_BASE_URL || "";
+    const origin = req.headers.get("origin") || getRequestOrigin();
     const manageUrl = `${origin}/mi-cita/${booking.code}`;
 
     const lines = [
