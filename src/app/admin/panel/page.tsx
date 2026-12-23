@@ -6,7 +6,7 @@ import { revalidatePath } from "next/cache";
 import { isAdminAuthed, adminCookieName } from "@/lib/adminAuth";
 import { getSupabaseAdmin, isSupabaseConfigured } from "@/lib/supabase";
 import { getMunicipalities, getSettings } from "@/lib/data";
-import { formatCOP, STATUS_LABELS, whatsappLink, mapsLink } from "@/lib/config";
+import { formatCOP, STATUS_LABELS, whatsappLink, mapsLink, getBirthdayPromo, computeTotal } from "@/lib/config";
 import { formatDateTimeCO, ymdInBogota, addMinutes, overlaps, bogotaDateLabel } from "@/lib/time";
 
 export const dynamic = "force-dynamic";
@@ -42,7 +42,7 @@ async function getData() {
     const { data: c } = await sb.from("clients").select("*").order("updated_at", { ascending: false }).limit(200);
     clients = c || [];
   } else {
-    dbError = "Supabase no estÃ¡ configurado. Puedes ver la web pÃºblica, pero el panel necesita la base de datos.";
+    dbError = "Supabase no está configurado. Puedes ver la web pública, pero el panel necesita la base de datos.";
   }
   return { settings, municipalities, bookings, slots, clients, dbError };
 }
@@ -50,7 +50,7 @@ async function getData() {
 export default async function AdminPanel({
   searchParams,
 }: {
-  searchParams: { msg?: string; err?: string; date?: string; view?: string };
+  searchParams: { msg?: string; err?: string; date?: string; view?: string; wa?: string };
 }) {
   requireAdmin();
   const dateFilter = searchParams.date || ymdInBogota(new Date());
@@ -75,6 +75,10 @@ export default async function AdminPanel({
     return ymd === selectedDate;
   });
   const todaysSlots = slots.filter((s) => ymdInBogota(new Date(s.start_at)) === selectedDate);
+  const availableSlots = slots.filter((s: any) => {
+    if (!s.is_open || new Date(s.start_at) < new Date()) return false;
+    return !bookings.some((b: any) => b.slot_id === s.id && ["pending","confirmed","completed"].includes(b.status));
+  });
   const pendingCount = bookings.filter((b) => b.status === "pending").length;
   const todayCount = bookings.filter((b) => ymdInBogota(new Date(b.start_at)) === selectedDate && ["pending","confirmed","completed"].includes(b.status)).length;
 
@@ -128,7 +132,7 @@ export default async function AdminPanel({
       rows.push({ start_at: s.toISOString(), end_at: e.toISOString(), is_open: true });
       cursor = new Date(e.getTime() + breakMin * 60000);
     }
-    if (rows.length === 0) redirect(`/admin/panel?err=${encodeURIComponent("No se generÃ³ ninguna hora con ese rango.")}&date=${date}&view=${view}`);
+    if (rows.length === 0) redirect(`/admin/panel?err=${encodeURIComponent("No se generó ninguna hora con ese rango.")}&date=${date}&view=${view}`);
     const { data: existingSlots } = await sb.from("slots").select("start_at,end_at").gte("start_at", `${date}T00:00:00-05:00`).lte("start_at", `${date}T23:59:59-05:00`);
     const filtered = rows.filter(r => !(existingSlots || []).some((s: any) => overlaps(r.start_at, r.end_at, s.start_at, s.end_at)));
     if (filtered.length === 0) redirect(`/admin/panel?err=${encodeURIComponent("Todas esas horas ya existen o se cruzan.")}&date=${date}&view=${view}`);
@@ -171,7 +175,7 @@ export default async function AdminPanel({
     const status = String(formData.get("status") || "");
     const date = String(formData.get("date") || selectedDate);
     const allowed = ["pending","confirmed","completed","cancelled","no_show","rejected"];
-    if (!allowed.includes(status)) redirect(`/admin/panel?err=Estado+invÃ¡lido&date=${date}&view=${view}`);
+    if (!allowed.includes(status)) redirect(`/admin/panel?err=Estado+inválido&date=${date}&view=${view}`);
     const { data: booking } = await sb.from("bookings").select("*, clients(id,total_cuts,free_earned,birthday_year_used)").eq("id", id).maybeSingle();
     if (!booking) redirect(`/admin/panel?err=Reserva+no+encontrada&date=${date}&view=${view}`);
     const prevStatus = booking.status;
@@ -232,7 +236,7 @@ export default async function AdminPanel({
     };
     await sb.from("settings").upsert({ id: true, ...payload });
     revalidatePath("/"); revalidatePath("/admin/panel");
-    redirect(`/admin/panel?msg=${encodeURIComponent("ConfiguraciÃ³n guardada.")}&date=${selectedDate}&view=${view}`);
+    redirect(`/admin/panel?msg=${encodeURIComponent("Configuración guardada.")}&date=${selectedDate}&view=${view}`);
   }
 
   async function saveMunicipalities(formData: FormData) {
@@ -271,7 +275,7 @@ export default async function AdminPanel({
     const fullName = String(formData.get("full_name") || "").trim();
     const phoneRaw = String(formData.get("phone") || "").trim();
     const birthday = String(formData.get("birthday") || "") || null;
-    const municipality = String(formData.get("municipality") || "MedellÃ­n");
+    const municipality = String(formData.get("municipality") || "Medellín");
     const neighborhood = String(formData.get("neighborhood") || "").trim() || "N/A";
     const address = String(formData.get("address") || "").trim() || "N/A";
     const date = String(formData.get("date") || selectedDate);
@@ -314,6 +318,110 @@ export default async function AdminPanel({
     redirect(`/admin/panel?msg=${encodeURIComponent("Corte manual registrado.")}&date=${selectedDate}&view=${view}`);
   }
 
+  async function createWhatsappBooking(formData: FormData) {
+    "use server";
+    requireAdmin();
+    const sb = sbOrThrow();
+    const fullName = String(formData.get("full_name") || "").trim();
+    const phoneRaw = String(formData.get("phone") || "").trim();
+    const birthday = String(formData.get("birthday") || "") || null;
+    const municipality = String(formData.get("municipality") || "Medellín");
+    const neighborhood = String(formData.get("neighborhood") || "").trim();
+    const address = String(formData.get("address") || "").trim();
+    const notes = String(formData.get("notes") || "").trim();
+    const slotId = String(formData.get("slot_id") || "").trim();
+    const date = String(formData.get("date") || selectedDate);
+    const time = String(formData.get("time") || "09:00");
+    const duration = Number(formData.get("duration") || settings.service_duration_min || 60);
+    const status = String(formData.get("status") || "confirmed") === "pending" ? "pending" : "confirmed";
+    const consentWa = String(formData.get("consent_whatsapp") || "") === "on";
+    const errUrl = (e: string) => `/admin/panel?err=${encodeURIComponent(e)}&date=${date}&view=${view}`;
+    if (!fullName || !phoneRaw) redirect(errUrl("Nombre y celular son obligatorios."));
+    if (!address || !neighborhood) redirect(errUrl("Barrio y dirección son obligatorios."));
+    if (!consentWa) redirect(errUrl("Confirma que el cliente autorizó el tratamiento de datos por WhatsApp."));
+    const phone = phoneRaw.replace(/\D/g, "");
+    if (phone.length < 10) redirect(errUrl("El celular no es válido."));
+
+    let targetSlot: any = null;
+    if (slotId) {
+      const { data: s } = await sb.from("slots").select("id,start_at,end_at,is_open").eq("id", slotId).maybeSingle();
+      if (!s || !s.is_open || new Date(s.start_at) < new Date()) redirect(errUrl("La hora seleccionada ya no está disponible."));
+      const { data: taken } = await sb.from("bookings").select("id").eq("slot_id", slotId).in("status", ["pending","confirmed","completed"]).maybeSingle();
+      if (taken) redirect(errUrl("Esa hora ya está reservada."));
+      targetSlot = s;
+    } else {
+      if (!date || !time) redirect(errUrl("Selecciona una hora o escribe fecha y hora."));
+      const startAt = new Date(`${date}T${time}:00-05:00`).toISOString();
+      const endAt = new Date(new Date(startAt).getTime() + duration * 60000).toISOString();
+      if (isNaN(new Date(startAt).getTime()) || new Date(startAt) < new Date()) redirect(errUrl("La fecha/hora debe ser futura."));
+      const settingsNow = await getSettings();
+      const { data: dayBookings } = await sb.from("bookings").select("id,start_at,end_at,travel_buffer_min,status").gte("start_at", startAt).lte("start_at", endAt).in("status", ["pending","confirmed"]);
+      const conflict = (dayBookings || []).some((b: any) => overlaps(startAt, addMinutes(endAt, settingsNow.buffer_min), b.start_at, addMinutes(b.end_at, Number(b.travel_buffer_min || 0))));
+      if (conflict) redirect(errUrl("Esa hora se cruza con otro turno o desplazamiento."));
+      const { data: createdSlot, error: slErr } = await sb.from("slots").insert({ start_at: startAt, end_at: endAt, is_open: true }).select("id,start_at,end_at").single();
+      if (slErr || !createdSlot) redirect(errUrl("No se pudo crear la hora: " + (slErr?.message || "")));
+      targetSlot = createdSlot;
+    }
+
+    const { data: muni } = await sb.from("municipalities").select("name,fee").eq("name", municipality).eq("active", true).maybeSingle();
+    if (!muni) redirect(errUrl("Municipio no válido."));
+
+    let { data: client } = await sb.from("clients").select("*").eq("phone", phone).maybeSingle();
+    let clientId: string;
+    if (client) {
+      clientId = client.id;
+      await sb.from("clients").update({ full_name: fullName, birthday: birthday || client.birthday, default_municipality: municipality, default_neighborhood: neighborhood, default_address: address, updated_at: new Date().toISOString() }).eq("id", clientId);
+    } else {
+      const { data: nc, error: cErr } = await sb.from("clients").insert({ phone, full_name: fullName, birthday, default_municipality: municipality, default_neighborhood: neighborhood, default_address: address }).select("id").single();
+      if (cErr || !nc) redirect(errUrl("No se pudo crear el cliente."));
+      clientId = nc.id;
+      client = { id: clientId, total_cuts: 0, free_earned: 0, birthday_year_used: null };
+    }
+
+    const settingsNow = await getSettings();
+    const appointmentYmd = ymdInBogota(new Date(targetSlot.start_at));
+    const year = Number(appointmentYmd.slice(0, 4));
+    const { count: pendingCutCount } = await sb.from("bookings").select("id", { count: "exact", head: true }).eq("client_id", clientId).in("status", ["pending","confirmed"]).eq("counts_as_cut", true).eq("cut_counted", false);
+    const projectedCuts = Number(client.total_cuts || 0) + (pendingCutCount || 0);
+    const loyaltyApplies = (projectedCuts + 1) % (settingsNow.loyalty_every || 10) === 0;
+    const { data: bDayUsed } = await sb.from("bookings").select("id").eq("client_id", clientId).eq("promo_type", "birthday").in("status", ["pending","confirmed","completed"]).gte("start_at", `${year}-01-01T00:00:00`).lt("start_at", `${year + 1}-01-01T00:00:00`).maybeSingle();
+    const bPromo = getBirthdayPromo({ birthday, appointmentDate: appointmentYmd, birthdayYearUsed: client.birthday_year_used === year || !!bDayUsed ? year : client.birthday_year_used, servicePrice: settingsNow.service_price, birthdayPrice: settingsNow.birthday_price });
+    const calc = computeTotal({ servicePrice: settingsNow.service_price, travelFee: muni.fee, loyaltyApplies, birthdayDiscount: bPromo.applies ? bPromo.discount : 0 });
+
+    const { data: booking, error: bkErr } = await sb.from("bookings").insert({
+      client_id: clientId, slot_id: targetSlot.id, full_name: fullName, phone, birthday, municipality, neighborhood, address, notes,
+      start_at: targetSlot.start_at, end_at: targetSlot.end_at, travel_buffer_min: settingsNow.buffer_min,
+      service_price: settingsNow.service_price, travel_fee: muni.fee, discount: calc.discount, total: calc.total, promo_type: calc.promoType,
+      status, counts_as_cut: true, cut_counted: false,
+    }).select("id,code").single();
+    if (bkErr || !booking) redirect(errUrl("No se pudo crear el turno: " + (bkErr?.message || "")));
+    await sb.from("slots").update({ is_open: false }).eq("id", targetSlot.id);
+    await sb.from("data_consents").insert({ client_id: clientId, phone, full_name: fullName, accepted: true, policy_version: "v1-2026-whatsapp" });
+
+    const when = formatDateTimeCO(targetSlot.start_at);
+    const origin = process.env.NEXT_PUBLIC_BASE_URL || "";
+    const manageUrl = `${origin}/mi-cita/${booking.code}`;
+    const msg = [
+      `Hola ${firstName(fullName)}, te confirmo tu turno en SG Barber:`,
+      ``,
+      `*Cuando:* ${when}`,
+      `*Servicio:* ${settingsNow.service_name}`,
+      `*Direccion:* ${address}, ${neighborhood}, ${municipality}`,
+      notes ? `*Indicaciones:* ${notes}` : "",
+      ``,
+      `*Domicilio:* ${formatCOP(muni.fee)}`,
+      calc.discount > 0 ? `*Descuento:* -${formatCOP(calc.discount)} (${calc.promoLabel})` : "",
+      `*TOTAL A COBRAR:* ${formatCOP(calc.total)}`,
+      ``,
+      `El domicilio siempre se cobra. Si necesitas cambiar o cancelar, por favor avisame.`,
+      manageUrl ? `*Gestionar mi turno:* ${manageUrl}` : "",
+      `— Samuel, SG Barber`,
+    ].filter(Boolean).join("\n");
+    const waUrl = whatsappLink(phone, msg);
+    revalidatePath("/"); revalidatePath("/admin/panel");
+    redirect(`/admin/panel?msg=${encodeURIComponent(`Turno ${status === "confirmed" ? "confirmado" : "pendiente"} creado para ${fullName}.`)}&wa=${encodeURIComponent(waUrl)}&date=${ymdInBogota(new Date(targetSlot.start_at))}&view=${view}`);
+  }
+
   const totalToCollect = filteredBookings.filter(b => ["confirmed","completed","pending"].includes(b.status)).reduce((s,b)=>s+Number(b.total||0),0);
   const totalCollectedDone = filteredBookings.filter(b => b.status === "completed").reduce((s,b)=>s+Number(b.total||0),0);
 
@@ -332,12 +440,21 @@ export default async function AdminPanel({
       </div>
 
       {searchParams.msg && <div className="notice notice-ok mt-5">{searchParams.msg}</div>}
+      {searchParams.wa && searchParams.wa.startsWith("https://wa.me/") && (
+        <div className="notice notice-ok mt-3 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+          <div>
+            <p className="font-semibold">Ahora envíale el turno al cliente por WhatsApp</p>
+            <p className="small mt-1">El turno ya quedó registrado en la agenda y la hora fue bloqueada. Falta enviar el mensaje.</p>
+          </div>
+          <a href={searchParams.wa} target="_blank" rel="noopener noreferrer" className="btn-primary whitespace-nowrap">Abrir WhatsApp y enviar</a>
+        </div>
+      )}
       {searchParams.err && <div className="notice notice-error mt-5">{searchParams.err}</div>}
       {dbError && <div className="notice notice-error mt-5">{dbError}</div>}
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mt-6">
         <Stat label="Pendientes" value={String(pendingCount)} />
-        <Stat label="Turnos del dÃ­a" value={String(todayCount)} />
+        <Stat label="Turnos del día" value={String(todayCount)} />
         <Stat label="A cobrar (filtro)" value={formatCOP(totalToCollect)} />
         <Stat label="Cobrado (atendidos)" value={formatCOP(totalCollectedDone)} />
       </div>
@@ -351,7 +468,7 @@ export default async function AdminPanel({
           <div>
             <label className="field-label">Vista</label>
             <select name="view" defaultValue={view} className="field-input !min-h-[46px]">
-              <option value="day">DÃ­a</option>
+              <option value="day">Día</option>
               <option value="week">Semana</option>
               <option value="all">Todas</option>
             </select>
@@ -359,9 +476,79 @@ export default async function AdminPanel({
           <button className="btn-primary !min-h-[46px]" type="submit">Ver</button>
         </form>
         <div className="small sm:ml-auto">
-          {view === "week" ? `Semana: ${bogotaDateLabel(mondayYmd)} â€” ${bogotaDateLabel(sundayYmd)}` : view === "day" ? `DÃ­a: ${bogotaDateLabel(selectedDate)}` : "Mostrando todas las reservas"}
+          {view === "week" ? `Semana: ${bogotaDateLabel(mondayYmd)} â€” ${bogotaDateLabel(sundayYmd)}` : view === "day" ? `Día: ${bogotaDateLabel(selectedDate)}` : "Mostrando todas las reservas"}
         </div>
       </div>
+
+      <section className="card p-5 mt-6 border-[rgba(201,164,92,0.35)]">
+        <h2 className="font-display text-xl text-[#E8D9B5]">Dar turno por WhatsApp</h2>
+        <p className="small mt-1">Cuando un cliente te escribe, dale una hora aquí. El turno queda registrado, la hora se bloquea y se prepara el mensaje de confirmación para WhatsApp.</p>
+        <form action={createWhatsappBooking} className="mt-4 grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="sm:col-span-2">
+            <label className="field-label">Nombre del cliente</label>
+            <input name="full_name" className="field-input" required />
+          </div>
+          <div>
+            <label className="field-label">Celular / WhatsApp</label>
+            <input name="phone" className="field-input" placeholder="300 123 4567" required />
+          </div>
+          <div>
+            <label className="field-label">Cumpleaños (para promo)</label>
+            <input name="birthday" type="date" className="field-input" />
+          </div>
+          <div className="sm:col-span-2">
+            <label className="field-label">Hora disponible (o crea una abajo)</label>
+            <select name="slot_id" className="field-input">
+              <option value="">-- Crear hora nueva con fecha/hora --</option>
+              {availableSlots.slice(0, 60).map((s: any) => (
+                <option key={s.id} value={s.id}>{formatDateTimeCO(s.start_at)}</option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="field-label">Fecha (si creas hora)</label>
+            <input name="date" type="date" defaultValue={selectedDate} className="field-input" />
+          </div>
+          <div>
+            <label className="field-label">Hora (si creas hora)</label>
+            <input name="time" type="time" className="field-input" />
+          </div>
+          <div>
+            <label className="field-label">Municipio</label>
+            <select name="municipality" className="field-input" defaultValue="Medellín">
+              {municipalities.map((m: any) => <option key={m.name} value={m.name}>{m.name} (+{formatCOP(m.fee)})</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="field-label">Barrio</label>
+            <input name="neighborhood" className="field-input" required />
+          </div>
+          <div className="sm:col-span-2">
+            <label className="field-label">Dirección</label>
+            <input name="address" className="field-input" required />
+          </div>
+          <div>
+            <label className="field-label">Estado</label>
+            <select name="status" className="field-input" defaultValue="confirmed">
+              <option value="confirmed">Confirmado</option>
+              <option value="pending">Pendiente</option>
+            </select>
+          </div>
+          <div className="sm:col-span-3">
+            <label className="field-label">Indicaciones (opcional)</label>
+            <input name="notes" className="field-input" placeholder="Portería, referencias..." />
+          </div>
+          <div className="sm:col-span-2 lg:col-span-4">
+            <label className="flex gap-3 items-start cursor-pointer text-sm text-[#CFC3AE]">
+              <input type="checkbox" name="consent_whatsapp" className="mt-1 w-5 h-5 accent-[#C9A45C] flex-shrink-0" required />
+              <span>El cliente autorizó por WhatsApp el tratamiento de sus datos para agendar el turno y recibir la confirmación (Ley 1581).</span>
+            </label>
+          </div>
+          <div className="sm:col-span-2 lg:col-span-4">
+            <button className="btn-primary w-full" type="submit">Crear turno y preparar WhatsApp</button>
+          </div>
+        </form>
+      </section>
 
       <div className="grid xl:grid-cols-2 gap-6 mt-6">
         <section className="card p-5">
@@ -377,7 +564,7 @@ export default async function AdminPanel({
               <input type="time" name="time" className="field-input" required />
             </div>
             <div>
-              <label className="field-label">DuraciÃ³n (min)</label>
+              <label className="field-label">Duración (min)</label>
               <input type="number" name="duration" defaultValue={settings.service_duration_min} min={15} step={5} className="field-input" />
             </div>
             <button className="btn-primary" type="submit">Abrir hora</button>
@@ -403,7 +590,7 @@ export default async function AdminPanel({
                 <input type="number" name="breakMin" defaultValue={settings.buffer_min} min={0} step={5} className="field-input" />
               </div>
               <div>
-                <label className="field-label">DuraciÃ³n</label>
+                <label className="field-label">Duración</label>
                 <input type="number" name="duration" defaultValue={settings.service_duration_min} min={15} step={5} className="field-input" />
               </div>
               <button className="btn-outline col-span-2 sm:col-span-5" type="submit">Generar horas</button>
@@ -411,9 +598,9 @@ export default async function AdminPanel({
           </details>
 
           <div className="mt-6">
-            <h3 className="text-sm font-bold text-[#E8D9B5] mb-3">Horas del dÃ­a ({todaysSlots.length})</h3>
+            <h3 className="text-sm font-bold text-[#E8D9B5] mb-3">Horas del día ({todaysSlots.length})</h3>
             {todaysSlots.length === 0 ? (
-              <p className="small">No hay horas creadas para este dÃ­a.</p>
+              <p className="small">No hay horas creadas para este día.</p>
             ) : (
               <div className="space-y-2 max-h-80 overflow-auto pr-1">
                 {todaysSlots.map((s: any) => {
@@ -457,15 +644,15 @@ export default async function AdminPanel({
           <form action={createManualCut} className="mt-4 grid sm:grid-cols-2 gap-3">
             <div className="sm:col-span-2"><label className="field-label">Nombre</label><input name="full_name" className="field-input" required /></div>
             <div><label className="field-label">Celular</label><input name="phone" className="field-input" required /></div>
-            <div><label className="field-label">CumpleaÃ±os (opcional)</label><input name="birthday" type="date" className="field-input" /></div>
+            <div><label className="field-label">Cumpleaños (opcional)</label><input name="birthday" type="date" className="field-input" /></div>
             <div>
               <label className="field-label">Municipio</label>
-              <select name="municipality" className="field-input" defaultValue="MedellÃ­n">
+              <select name="municipality" className="field-input" defaultValue="Medellín">
                 {municipalities.map((m: any) => <option key={m.name} value={m.name}>{m.name}</option>)}
               </select>
             </div>
             <div><label className="field-label">Barrio</label><input name="neighborhood" className="field-input" placeholder="Opcional" /></div>
-            <div className="sm:col-span-2"><label className="field-label">DirecciÃ³n</label><input name="address" className="field-input" placeholder="Opcional" /></div>
+            <div className="sm:col-span-2"><label className="field-label">Dirección</label><input name="address" className="field-input" placeholder="Opcional" /></div>
             <div><label className="field-label">Fecha</label><input name="date" type="date" className="field-input" defaultValue={selectedDate} required /></div>
             <div><label className="field-label">Hora</label><input name="time" type="time" className="field-input" defaultValue="12:00" required /></div>
             <div><label className="field-label">Precio servicio</label><input name="service_price" type="number" className="field-input" defaultValue={settings.service_price} /></div>
@@ -481,7 +668,7 @@ export default async function AdminPanel({
         <div className="flex items-end justify-between gap-4 flex-wrap">
           <div>
             <h2 className="font-display text-xl text-[#E8D9B5]">Turnos / agenda</h2>
-            <p className="small mt-1">Confirma, rechaza, marca atendido o no asistiÃ³. TambiÃ©n puedes avisar por WhatsApp.</p>
+            <p className="small mt-1">Confirma, rechaza, marca atendido o no asistió. También puedes avisar por WhatsApp.</p>
           </div>
           <p className="small">{filteredBookings.length} turno(s) en esta vista</p>
         </div>
@@ -493,9 +680,9 @@ export default async function AdminPanel({
             <table className="admin-table">
               <thead>
                 <tr>
-                  <th>CuÃ¡ndo</th>
+                  <th>Cuándo</th>
                   <th>Cliente</th>
-                  <th>UbicaciÃ³n</th>
+                  <th>Ubicación</th>
                   <th>Total</th>
                   <th>Estado</th>
                   <th>Acciones</th>
@@ -511,7 +698,7 @@ export default async function AdminPanel({
                       <td>
                         <div className="font-semibold text-[#F0E8D8] whitespace-nowrap">{formatDateTimeCO(b.start_at)}</div>
                         <div className="text-xs text-[#AFA695] mt-1">Buffer: {b.travel_buffer_min || 0} min</div>
-                        {b.promo_type && <div className="text-xs text-[#D9C28A] mt-1">Promo: {b.promo_type === "loyalty" ? "10Âº gratis" : "CumpleaÃ±os"}</div>}
+                        {b.promo_type && <div className="text-xs text-[#D9C28A] mt-1">Promo: {b.promo_type === "loyalty" ? "10Âº gratis" : "Cumpleaños"}</div>}
                       </td>
                       <td>
                         <div className="font-semibold text-[#F0E8D8]">{b.full_name}</div>
@@ -541,7 +728,7 @@ export default async function AdminPanel({
                           {b.status === "confirmed" && (
                             <>
                               <form action={setBookingStatus}><input type="hidden" name="id" value={b.id} /><input type="hidden" name="status" value="completed" /><input type="hidden" name="date" value={selectedDate} /><input type="hidden" name="view" value={view} /><button className="btn-ghost !min-h-[34px] !px-2 !text-xs" type="submit">Atendido</button></form>
-                              <form action={setBookingStatus}><input type="hidden" name="id" value={b.id} /><input type="hidden" name="status" value="no_show" /><input type="hidden" name="date" value={selectedDate} /><input type="hidden" name="view" value={view} /><button className="btn-ghost !min-h-[34px] !px-2 !text-xs !text-[#F2A0A0]" type="submit">No asistiÃ³</button></form>
+                              <form action={setBookingStatus}><input type="hidden" name="id" value={b.id} /><input type="hidden" name="status" value="no_show" /><input type="hidden" name="date" value={selectedDate} /><input type="hidden" name="view" value={view} /><button className="btn-ghost !min-h-[34px] !px-2 !text-xs !text-[#F2A0A0]" type="submit">No asistió</button></form>
                               <form action={setBookingStatus}><input type="hidden" name="id" value={b.id} /><input type="hidden" name="status" value="cancelled" /><input type="hidden" name="date" value={selectedDate} /><input type="hidden" name="view" value={view} /><button className="btn-ghost !min-h-[34px] !px-2 !text-xs !text-[#F2A0A0]" type="submit">Cancelar</button></form>
                             </>
                           )}
@@ -560,17 +747,17 @@ export default async function AdminPanel({
 
       <div className="grid xl:grid-cols-2 gap-6 mt-6">
         <section className="card p-5">
-          <h2 className="font-display text-xl text-[#E8D9B5]">ConfiguraciÃ³n</h2>
-          <p className="small mt-1">Ajusta precio, duraciÃ³n, buffer de desplazamiento y WhatsApp.</p>
+          <h2 className="font-display text-xl text-[#E8D9B5]">Configuración</h2>
+          <p className="small mt-1">Ajusta precio, duración, buffer de desplazamiento y WhatsApp.</p>
           <form action={saveSettings} className="mt-4 grid sm:grid-cols-2 gap-3">
             <div className="sm:col-span-2"><label className="field-label">Nombre del servicio</label><input name="service_name" className="field-input" defaultValue={settings.service_name} /></div>
             <div><label className="field-label">Precio servicio (COP)</label><input name="service_price" type="number" className="field-input" defaultValue={settings.service_price} /></div>
-            <div><label className="field-label">Precio cumpleaÃ±os (COP)</label><input name="birthday_price" type="number" className="field-input" defaultValue={settings.birthday_price} /></div>
-            <div><label className="field-label">DuraciÃ³n (min)</label><input name="service_duration_min" type="number" className="field-input" defaultValue={settings.service_duration_min} /></div>
+            <div><label className="field-label">Precio cumpleaños (COP)</label><input name="birthday_price" type="number" className="field-input" defaultValue={settings.birthday_price} /></div>
+            <div><label className="field-label">Duración (min)</label><input name="service_duration_min" type="number" className="field-input" defaultValue={settings.service_duration_min} /></div>
             <div><label className="field-label">Buffer desplazamiento (min)</label><input name="buffer_min" type="number" className="field-input" defaultValue={settings.buffer_min} /></div>
-            <div><label className="field-label">Cada cuÃ¡ntos cortes hay gratis</label><input name="loyalty_every" type="number" className="field-input" defaultValue={settings.loyalty_every} /></div>
+            <div><label className="field-label">Cada cuántos cortes hay gratis</label><input name="loyalty_every" type="number" className="field-input" defaultValue={settings.loyalty_every} /></div>
             <div><label className="field-label">WhatsApp (con indicativo)</label><input name="admin_whatsapp" className="field-input" defaultValue={settings.admin_whatsapp} /></div>
-            <div className="sm:col-span-2"><button className="btn-primary w-full" type="submit">Guardar configuraciÃ³n</button></div>
+            <div className="sm:col-span-2"><button className="btn-primary w-full" type="submit">Guardar configuración</button></div>
           </form>
         </section>
 
@@ -603,11 +790,11 @@ export default async function AdminPanel({
 
       <section className="card p-5 mt-6 mb-10">
         <h2 className="font-display text-xl text-[#E8D9B5]">Clientes</h2>
-        <p className="small mt-1">Historial bÃ¡sico y conteo de cortes por celular.</p>
-        {clients.length === 0 ? <p className="small mt-4">AÃºn no hay clientes.</p> : (
+        <p className="small mt-1">Historial básico y conteo de cortes por celular.</p>
+        {clients.length === 0 ? <p className="small mt-4">Aún no hay clientes.</p> : (
           <div className="table-wrap mt-4">
             <table className="admin-table">
-              <thead><tr><th>Cliente</th><th>Celular</th><th>Cortes</th><th>Gratis ganados</th><th>CumpleaÃ±os</th><th>Ãšltima direcciÃ³n</th></tr></thead>
+              <thead><tr><th>Cliente</th><th>Celular</th><th>Cortes</th><th>Gratis ganados</th><th>Cumpleaños</th><th>Ãšltima dirección</th></tr></thead>
               <tbody>
                 {clients.map((c: any) => (
                   <tr key={c.id}>
