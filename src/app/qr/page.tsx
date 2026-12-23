@@ -23,9 +23,15 @@ export default function QrPage() {
           <a href={origin} className="btn-outline w-full">Abrir la web</a>
         </div>
       </div>
-      <p className="small mt-5">
-        Nota: mientras estés en `localhost`, el QR solo funciona en tu computador. Cuando publiques la web, abre esta misma página en el dominio público para descargar el QR definitivo.
-      </p>
+      {origin.includes("localhost") || origin.includes("127.0.0.1") ? (
+        <p className="small mt-5">
+          Nota: estás viendo la versión local, así que este QR solo funciona en tu computador. Ábrelo desde el dominio público para descargar el QR definitivo.
+        </p>
+      ) : (
+        <p className="small mt-5">
+          Este QR ya apunta a tu web pública. Compártelo por WhatsApp o imprímelo para que tus clientes agenden directo.
+        </p>
+      )}
     </main>
   );
 }
